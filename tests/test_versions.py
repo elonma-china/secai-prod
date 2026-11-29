@@ -105,6 +105,9 @@ def image(iid: str, tags, *, created="2026-11-27T06:40:01.979808192Z", labels=No
             "Created": created, "Config": {"Labels": labels, "Env": [f"HF_TOKEN={SECRET}", *env]}}
 
 
+VM_TAG = "secai-pentestcode:vm-0d9b296a-20261129"
+
+
 def world() -> dict:
     """Mô phỏng máy prod ngày 2026-11-27 (rút gọn pool pentestcode còn 3 container)."""
     rev_fe, rev_rep, rev_pc = "4c590be8" + "a" * 32, "c4c3c802" + "b" * 32, "0d9b296a" + "c" * 32
@@ -123,6 +126,7 @@ def world() -> dict:
         image(hid("b"), ["docker.elastic.co/elasticsearch/elasticsearch:8.15.3"]),
         image(hid("c"), ["secai-agent-gateway:dev-foo"]),
         image(hid("d"), ["poclab/thing:latest"]),
+        image(hid("f"), [VM_TAG], labels={"org.opencontainers.image.revision": rev_pc}),
     ]
     conts = [
         container("secai-docker-gateway", GW_TAG, hid("1"), env=gw_env),
@@ -135,6 +139,8 @@ def world() -> dict:
         container("secai-translation-converter", "secai-doc-convert-svc:1", hid("6"), health=None, project=None),
         *(container(n, "secai-pentestcode:1.3.14-tools", hid("7"), labels={"org.opencontainers.image.revision": rev_pc})
           for n in ("secai-docker-pentestcode", "secai-docker-pentestcode-1", "secai-docker-pentestcode-2")),
+        *(container(n, VM_TAG, hid("f"), labels={"org.opencontainers.image.revision": rev_pc})
+          for n in ("secai-ev2-vm-a", "secai-ev2-vm-b")),
         container("secai-docker-qdrant", "qdrant/qdrant:v1.10.1", hid("8")),
         container("secai-docker-neo4j", "neo4j:5.20-community", hid("9")),
         container("secai-docker-redis", "redis:7-alpine", hid("a")),
@@ -237,6 +243,7 @@ def test_status_flags_match_the_real_machine(sb: Sandbox) -> None:
     assert s["review-canary"]["flags"] == ["floating-tag", "no-revision"]
     assert s["translation-converter"]["flags"] == ["floating-tag"]  # không dựng từ repo: không đòi revision
     assert s["pentestcode-pool"]["flags"] == ["floating-tag:minor"] and s["pentestcode-pool"]["running"] == 3
+    assert s["pentestcode-vm"]["flags"] == [] and s["pentestcode-vm"]["running"] == 2
     assert s["qdrant"]["flags"] == [] and s["elasticsearch"]["flags"] == []
     assert s["neo4j"]["flags"] == ["floating-tag"] and s["redis"]["flags"] == ["floating-tag"]
     assert "dev-stacks" not in s  # dev chỉ hiện khi hỏi
@@ -496,7 +503,7 @@ def test_snapshot_baseline_then_silent_then_observed(sb: Sandbox) -> None:
     first = sb.entries()
     assert {e["action"] for e in first} == {"baseline"}
     assert {e["service"] for e in first} == {"gateway", "translation-frontend", "report-backend", "review-frontend", "review-canary",
-                                            "translation-converter", "pentestcode-pool", "qdrant", "neo4j", "redis", "elasticsearch"}
+                                            "translation-converter", "pentestcode-pool", "pentestcode-vm", "qdrant", "neo4j", "redis", "elasticsearch"}
     pool = next(e for e in first if e["service"] == "pentestcode-pool")
     assert len(pool["containers"]) == 3
     sb.run("snapshot")

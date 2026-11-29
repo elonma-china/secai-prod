@@ -63,6 +63,8 @@ APP_CONTAINERS = GATEWAY_TRIO + (
 DATASTORES = ("secai-docker-qdrant", "secai-docker-neo4j", "secai-docker-redis", "secai-docker-es")
 POOL_RE = re.compile(r"^secai-docker-pentestcode(-\d+)?$")
 POOL_EXPECTED = 25
+VM_POOL_RE = re.compile(r"^secai-ev2-vm-[ab]$")
+VM_NAMES = ("secai-ev2-vm-a", "secai-ev2-vm-b")
 DEV_PROJECT_PREFIX = "secai-gw-dev-"
 FIRST_PARTY_IMAGES = "secai-*"  # pattern repo cho `docker images` (OPS-RES-4)
 
@@ -635,7 +637,7 @@ class Ctx:
 
 
 def in_scope(name: str) -> bool:
-    return name in APP_CONTAINERS or name in DATASTORES or bool(POOL_RE.match(name))
+    return name in APP_CONTAINERS or name in DATASTORES or bool(POOL_RE.match(name)) or bool(VM_POOL_RE.match(name))
 
 
 def first_party(ref: str) -> bool:
@@ -1416,16 +1418,25 @@ def mon_running(ctx: Ctx) -> R:
                  "systemctl status docker; kiểm prod ngay")
     bad = [f"{n} (thiếu)" for n in APP_CONTAINERS + DATASTORES if n not in cs]
     pool = [n for n in cs if POOL_RE.match(n)]
+    gw = cs.get("secai-docker-gateway")
+    vm_mode = bool(gw) and "http://vm-a:" in ctx.env(gw).get("IAS_SERVER_POOL", "")  # không in giá trị env
+    if vm_mode:
+        bad += [f"{n} (thiếu)" for n in VM_NAMES if n not in cs]
+        bad += [f"gateway thiếu mount {d}" for d in ("/ias-pool-home-a", "/ias-pool-home-b") if not mounted(gw, d)]
+        if "10100" not in [str(g) for g in (gw.get("HostConfig") or {}).get("GroupAdd") or []]:
+            bad.append("gateway thiếu GroupAdd 10100")
     for name, c in sorted(cs.items()):
         s_ = c.get("State") or {}
+        if vm_mode and POOL_RE.match(name):
+            continue  # pool cũ đã retire: running hay exited đều được
         h = (s_.get("Health") or {}).get("Status")
         if s_.get("Status") != "running" or (h and h != "healthy"):
             bad.append(f"{name} ({s_.get('Status')}{'/' + h if h else ''})")
-    if len(pool) < POOL_EXPECTED:
+    if not vm_mode and len(pool) < POOL_EXPECTED:
         bad.append(f"pool pentestcode {len(pool)}/{POOL_EXPECTED}")
     if bad:
         return R(FAIL, short(bad))
-    return R(PASS, f"{len(cs)} container chạy (pool {len(pool)}), có healthcheck thì healthy "
+    return R(PASS, f"{len(cs)} container chạy ({'chế độ VM' if vm_mode else f'pool {len(pool)}'}), có healthcheck thì healthy "
                    "(healthcheck chỉ là liveness: /health trả 200 cả khi degraded, xem OPS-MON-7)")
 
 
@@ -1585,7 +1596,7 @@ def listening_any(proc_net: Path) -> dict[int, set[str]]:
 def sec_app_ports(ctx: Ctx) -> R:
     bad, unknown = [], []
     listen = listening_any(ctx.cfg.proc_net)
-    for n in APP_CONTAINERS + tuple(sorted(x for x in ctx.containers() if POOL_RE.match(x))):
+    for n in APP_CONTAINERS + tuple(sorted(x for x in ctx.containers() if POOL_RE.match(x) or VM_POOL_RE.match(x))):
         c = ctx.containers().get(n)
         if not c:
             continue

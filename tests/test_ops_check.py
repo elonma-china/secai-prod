@@ -631,6 +631,63 @@ def test_stopped_or_unhealthy_containers_and_short_pool(w: World) -> None:
     assert r.status == oc.FAIL and "secai-docker-redis (exited" in r.evidence and "unhealthy" in r.evidence and "24/25" in r.evidence
 
 
+def _vm_mode(w: World, old: str = "exited") -> None:
+    gw = w.c("secai-docker-gateway")
+    gw["Config"]["Env"] += ["IAS_SERVER_POOL=http://vm-a:5101|/ias-pool-home-a/slot1"]
+    gw["Mounts"] += [{"Type": "volume", "Source": "/v", "Destination": d} for d in ("/ias-pool-home-a", "/ias-pool-home-b")]
+    gw["HostConfig"]["GroupAdd"] = ["10100"]
+    pool = "secai-pentestcode:pool-1a2b3c4d-20261120"
+    for n in ("secai-ev2-vm-a", "secai-ev2-vm-b"):
+        w.add(n, pool, mem=1 << 30)
+    for c in w.containers:
+        if oc.POOL_RE.match(c["Name"][1:]):
+            c["State"]["Status"] = old
+            c["State"]["Health"] = None
+
+
+def test_pool_vm_mode_pass(w: World) -> None:
+    _vm_mode(w, old="running")
+    assert one(w, "OPS-MON-1").status == oc.PASS
+
+
+def test_pool_vm_mode_old_exited_ok(w: World) -> None:
+    _vm_mode(w)
+    w.containers = [c for c in w.containers if c["Name"] != "/secai-docker-pentestcode-24"]
+    r = one(w, "OPS-MON-1")
+    assert r.status == oc.PASS and "chế độ VM" in r.evidence and "http://vm-a" not in r.evidence
+
+
+def test_pool_vm_mode_vm_unhealthy_fail(w: World) -> None:
+    _vm_mode(w)
+    w.c("secai-ev2-vm-b")["State"]["Health"] = {"Status": "unhealthy"}
+    w.containers = [c for c in w.containers if c["Name"] != "/secai-ev2-vm-a"]
+    r = one(w, "OPS-MON-1")
+    assert r.status == oc.FAIL and "secai-ev2-vm-b (running/unhealthy)" in r.evidence and "secai-ev2-vm-a (thiếu)" in r.evidence
+
+
+def test_pool_vm_mode_missing_mount_fail(w: World) -> None:
+    _vm_mode(w)
+    gw = w.c("secai-docker-gateway")
+    gw["Mounts"] = [m for m in gw["Mounts"] if m["Destination"] != "/ias-pool-home-b"]
+    gw["HostConfig"]["GroupAdd"] = []
+    r = one(w, "OPS-MON-1")
+    assert r.status == oc.FAIL and "/ias-pool-home-b" in r.evidence and "GroupAdd 10100" in r.evidence
+
+
+def test_pool_old_mode_unchanged(w: World) -> None:
+    w.c("secai-docker-pentestcode-3")["State"]["Status"] = "exited"
+    r = one(w, "OPS-MON-1")
+    assert r.status == oc.FAIL and "secai-docker-pentestcode-3 (exited" in r.evidence
+
+
+def test_vm_in_scope_for_port_check(w: World) -> None:
+    _vm_mode(w)
+    assert oc.in_scope("secai-ev2-vm-a")
+    w.c("secai-ev2-vm-a")["HostConfig"]["PortBindings"] = {"5101/tcp": [{"HostIp": "0.0.0.0", "HostPort": "5101"}]}
+    r = one(w, "OPS-SEC-2")
+    assert r.status == oc.FAIL and "secai-ev2-vm-a" in r.evidence
+
+
 def test_restart_policy_and_unbounded_logs(w: World) -> None:
     w.c("secai-report-backend")["HostConfig"]["RestartPolicy"] = {"Name": "no"}
     w.c("secai-docker-es")["HostConfig"]["LogConfig"] = {"Type": "json-file", "Config": {}}
