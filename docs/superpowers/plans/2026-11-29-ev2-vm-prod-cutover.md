@@ -41,7 +41,19 @@
 
 ## Tiền điều kiện (chặn Task 6–7)
 
-- **LLM prod hiện không kết nối được.** `QWEN_BASE_URL` trỏ tới `148.113.245.56:45419`; kiểm ngày 2026-11-29 trả `000`, vì instance Vast 62088958 đã huỷ. Thiếu LLM thì không chạy được nhóm A, B5 và D. Task 1–5 vẫn làm được offline. Từ Task 6 cần user dựng serving và đổi URL, hoặc cho phép thuê với ngân sách cụ thể.
+- **Serving mới (user cung cấp ngày 2026-11-29), đã ghi vào `.env` của `secai-docker`.** Bản sao lưu trước khi sửa: `.env.bak-before-serving-80157-20261129`, mode 600.
+
+  | Dịch vụ | Khoá `.env` | URL | Model | Kiểm 2026-11-29 |
+  |---|---|---|---|---|
+  | LLM (nginx, 2 replica) | `QWEN_BASE_URL`, `QWEN_API_KEY`, `QWEN_MODEL` | `http://80.15.7.37:44594/v1` | `secai1999/LLM-Autoscan-v1` | `/v1/models` 200; chat trả `pong` sau 0,74 s |
+  | Embedding | `EMBEDDING_API_URL`, `_KEY`, `_MODEL` | `http://80.15.7.37:44709` | `secai1999/Embedding-Autoscan-v1` | 200; vector 1024 chiều, 0,65 s |
+  | Rerank | `RERANKER_API_URL`, `_KEY`, `_MODEL` | `http://80.15.7.37:44688` | `secai1999/Rerank-Autoscan-v1` | 200; câu liên quan 0,999, câu không liên quan 0,0 |
+  | Dịch | (không nằm trong `.env`, xem bên dưới) | `http://80.15.7.37:44523` | `secai1999/Translate-Autoscan-v1` | `/health` 200, `/v1/models` 404 |
+  | OCR | (không nằm trong `.env`) | `http://80.15.7.37:44632` | `secai1999/OCR-Autoscan-v1` | không kết nối được |
+
+  Khoá cũ bị endpoint mới trả 401. Khoá mới do user nhập qua hộp secret, đã ghi vào `.env`, file tạm đã shred.
+- **`.env` mới chưa có hiệu lực.** Gateway và 25 container pentestcode chỉ đọc env lúc được tạo, nên vẫn đang trỏ endpoint cũ đã chết. Task 6 Step 0 áp `.env` mới, chỉ làm khi user cho phép.
+- Dịch và OCR của prod nằm trong profile translation (`~/secai-releases/main-5dedd8dd-20261128/translation-main.json`), trỏ tới `127.0.0.1:18868`/`18083` với model `tencent/Hy-MT2-7B` và `Qwen/Qwen3-VL-2B-Instruct`. Chuyển sang endpoint dịch/OCR mới là việc riêng, **ngoài plan này**.
 - Số đo idle ngày 2026-11-29:
   - Pool cũ: 25 container, 15,3 GiB RAM.
   - Host: 125 GiB RAM, còn khoảng 60 GiB khả dụng, 96 CPU.
@@ -212,6 +224,9 @@
 
 ### Task 6: Baseline trên prod hiện tại (cần LLM, user cho phép đợt tải)
 
+- [ ] **Step 0 (dừng hỏi user):** Áp `.env` mới cho prod: `docker compose -f <prod compose> up -d --no-deps --no-build gateway pentestcode pentestcode-1 … pentestcode-24`. Đây là quy trình "đổi GPU" có sẵn trong comment của compose prod. Lệnh này cắt các phiên exploit đang chạy, nên kiểm ledger trước như Review Focus 2.
+  - Kỳ vọng: `/health` :8131 có `embedding`/`reranker` ok. Từ trong `secai-docker-pentestcode-1`, `curl "$ORCA_LOCAL_BASE_URL/models"` trả 200.
+  - Rollback: chép `.env.bak-before-serving-80157-20261129` về `.env`, chạy lại đúng lệnh trên.
 - [ ] **Step 1:** Tiền điều kiện:
   - Từ trong `secai-docker-gateway`, `/v1/models` của LLM trả 200.
   - Các lab trong `local/loadtest-results/tools/labs.json` đang chạy, gồm `192.168.96.21:9000`.
