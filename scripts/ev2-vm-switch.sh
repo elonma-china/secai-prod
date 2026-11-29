@@ -29,12 +29,13 @@ TODAY=$(date +%Y%m%d)
 GW=secai-docker-gateway
 OLD_SVCS=(pentestcode); for i in $(seq 1 24); do OLD_SVCS+=("pentestcode-$i"); done
 
-die() { echo "ev2-vm-switch: $*" >&2; exit 1; }
-log() { echo ">> $*" >&2; }
+# `|| true`: stderr có thể đã chết (tty bị HUP, `| tee` chết); lỗi ghi không được làm set -e cắt ngang hoàn tác.
+die() { echo "ev2-vm-switch: $*" >&2 || true; exit 1; }
+log() { echo ">> $*" >&2 || true; }
 usage() { die "usage: $0 up <sha> [--force] | switch --yes [--force] | rollback --yes [--force] | retire --yes [--force]"; }
 need_yes() { [ "$YES" = 1 ] || die "cần --yes để thực hiện"; }
 priv() { local f; for f in "$@"; do : > "$f"; chmod 600 "$f"; done; }
-patch() { python3 -I "$PATCH" "$@" >&2; }
+patch() { python3 -I "$PATCH" "$@" >/dev/null; }  # stdout chỉ là dòng "đã đổi/không đổi"; lỗi vẫn ra stderr
 
 load_state() {
     VM_IMAGE=""; SOURCE_SHA=""; MODE_NOW=old; RETIRED=0
@@ -118,10 +119,11 @@ restore() {  # cp vào file có sẵn: giữ mode + inode của file prod
 # Hoàn tác switch/rollback dở: .env + compose về bản sao lưu vừa chụp, recreate gateway. Gọi qua `|| revert`
 # hoặc trap INT/TERM/HUP (SSH rớt giữa chừng). Bỏ qua tín hiệu trong lúc hoàn tác.
 revert() {
-    trap '' INT TERM HUP
-    log "LỖI sau khi đổi → hoàn tác .env + compose từ bản sao lưu, recreate gateway"
-    restore || die "restore lỗi, sao lưu: $BK"
-    recreate_gw || true
+    trap '' INT TERM HUP PIPE  # PIPE: ghi vào pipe đã đóng không được giết script giữa chừng
+    local rl=$BK/revert.log
+    log "LỖI sau khi đổi → hoàn tác .env + compose từ bản sao lưu, recreate gateway (chi tiết: $rl)"
+    restore 2>>"$rl" || die "restore lỗi, sao lưu: $BK"
+    recreate_gw >>"$rl" 2>&1 || true
     wait_health "$sha0" || log "CẢNH BÁO: /health vẫn sai sau hoàn tác, xem log gateway"
     die "$MODE thất bại, đã hoàn tác (sao lưu: $BK; MODE vẫn $MODE_NOW)"
 }
@@ -184,6 +186,7 @@ switch)
     [ -n "$VM_IMAGE" ] || die "chưa chạy up <sha> (không có VM_IMAGE trong $STATE)"
     [ "$MODE_NOW" != vm ] || die "đã ở MODE=vm"
     ! grep -q '# ev2-vm$' "$COMPOSE" || die "compose prod đã có dòng '# ev2-vm' dù MODE=old (switch dở?): khôi phục .env + compose từ $RELEASES/ev2-vm-*/ rồi chạy lại"
+    ! grep -q '^IAS_SERVER_POOL=.' "$ENVF" || die ".env đã có IAS_SERVER_POOL khác rỗng dù MODE=old (switch dở?): khôi phục .env + compose từ $RELEASES/ev2-vm-*/ rồi chạy lại"
     take_lock
     ledger_guard
     sha0=$(health_sha); [ -n "$sha0" ] || die "/health :8131 không trả git_sha; không đổi gì"

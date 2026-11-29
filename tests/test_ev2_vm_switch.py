@@ -193,10 +193,16 @@ class EvSandbox(Sandbox):
         st["containers"]["secai-docker-gateway"]["snap"] = {"pool": pool if vm else "", "mounts": vm, "gid": vm}
         self.state_file.write_text(json.dumps(st))
 
-    def term_on_first_sleep(self) -> None:
-        """sleep giả gửi SIGTERM cho script ở lần gọi đầu (mô phỏng SSH rớt giữa vòng chờ)."""
+    def term_on_first_sleep(self, sig: str = "TERM") -> None:
+        """sleep giả gửi tín hiệu cho script ở lần gọi đầu (mô phỏng SSH rớt giữa vòng chờ)."""
         mark = self.root / "term-sent"
-        self._stub("sleep", f'#!/bin/sh\n[ -e "{mark}" ] || {{ : > "{mark}"; kill -TERM $PPID; }}\nexit 0\n')
+        self._stub("sleep", f'#!/bin/sh\n[ -e "{mark}" ] || {{ : > "{mark}"; kill -{sig} $PPID; }}\nexit 0\n')
+
+    def run_dead_stderr(self, *args: str, **extra_env: str) -> int:
+        """stderr = /dev/full: mọi lần ghi stderr lỗi ENOSPC, như tty đã bị HUP."""
+        with open("/dev/full", "w") as full:
+            return subprocess.run(["bash", str(self.script), *args], cwd=self.root, env={**self.env, **extra_env},
+                                  stdout=subprocess.DEVNULL, stderr=full, timeout=180).returncode
 
     def up(self) -> None:
         res = self.run("up", self.c3)
@@ -354,6 +360,28 @@ def test_switch_reverts_on_signal(ev: EvSandbox) -> None:
     assert len(gw_ups(ev)) == 2 and ev.state_kv()["MODE"] == "old"
 
 
+@pytest.mark.parametrize("sig", ["TERM", "HUP"])
+def test_switch_reverts_on_signal_with_dead_stderr(ev: EvSandbox, sig: str) -> None:
+    ev.up()
+    env0, comp0 = ev.envf.read_bytes(), ev.compose.read_bytes()
+    ev.term_on_first_sleep(sig)
+    rc = ev.run_dead_stderr("switch", "--yes", FAKE_HEALTH_BAD_UPS="1")
+    assert rc != 0
+    assert len(gw_ups(ev)) == 2  # đã vào cửa sổ đã patch (recreate lần 1) rồi mới hoàn tác (lần 2)
+    assert ev.envf.read_bytes() == env0 and ev.compose.read_bytes() == comp0
+    assert ev.state_kv()["MODE"] == "old"
+
+
+def test_switch_refuses_when_env_pool_already_set(ev: EvSandbox) -> None:
+    ev.up()
+    subprocess.run([sys.executable, "-I", str(PATCH), "env-apply", str(ev.envf)], check=True, capture_output=True)
+    env1, comp0 = ev.envf.read_bytes(), ev.compose.read_bytes()  # kill -9 giữa env-apply và compose-apply
+    res = ev.run("switch", "--yes")
+    assert res.returncode != 0 and "IAS_SERVER_POOL" in res.stderr
+    assert ev.envf.read_bytes() == env1 and ev.compose.read_bytes() == comp0 and not ev.execs()
+    assert not (ev.releases / "ev2-vm" / "pool-before.txt").exists()
+
+
 def test_switch_refuses_when_compose_already_patched(ev: EvSandbox) -> None:
     ev.up()
     subprocess.run([sys.executable, "-I", str(PATCH), "compose-apply", str(ev.compose)], check=True, capture_output=True)
@@ -459,6 +487,17 @@ def test_rollback_reverts_on_signal(ev: EvSandbox) -> None:
     ev.term_on_first_sleep()
     res = ev.run("rollback", "--yes", FAKE_HEALTH_BAD_UPS="2")
     assert res.returncode != 0 and "hoàn tác" in res.stderr
+    assert ev.envf.read_bytes() == env1 and ev.compose.read_bytes() == comp1 and ev.state_kv()["MODE"] == "vm"
+
+
+@pytest.mark.parametrize("sig", ["TERM", "HUP"])
+def test_rollback_reverts_on_signal_with_dead_stderr(ev: EvSandbox, sig: str) -> None:
+    ev.switched()
+    env1, comp1 = ev.envf.read_bytes(), ev.compose.read_bytes()
+    ev.term_on_first_sleep(sig)
+    rc = ev.run_dead_stderr("rollback", "--yes", FAKE_HEALTH_BAD_UPS="2")
+    assert rc != 0
+    assert len(gw_ups(ev)) == 2
     assert ev.envf.read_bytes() == env1 and ev.compose.read_bytes() == comp1 and ev.state_kv()["MODE"] == "vm"
 
 

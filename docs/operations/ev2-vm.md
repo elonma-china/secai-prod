@@ -59,9 +59,9 @@ Script sửa hai file:
 - `.env`: `IAS_SERVER_POOL` lấy từ `stack/lib/pool.sh 12`, và `AGENT_POC_SOURCES_PATH=/srv/secai-data/poc-sources`.
 - Compose: trong `gateway:` thêm `group_add: ["10100"]` và 2 volume `secai-ev2-vm_pool-home-a`/`-b`, đặt sau dòng mount `pentestcode-pool-8` của gateway. Hai volume này cũng được khai `external: true` ở mục volumes top-level. Mọi dòng thêm vào đều có hậu tố `# ev2-vm`.
 
-Hỏng ở bất kỳ bước nào sau khi đã sửa file thì script tự hoàn tác: chép lại đúng byte `.env` và compose từ bản sao lưu, recreate gateway rồi thoát lỗi. `MODE` vẫn là `old`. Bị ngắt giữa chừng bằng Ctrl-C, `kill` hoặc rớt SSH (INT, TERM, HUP) cũng hoàn tác như vậy. Riêng `kill -9` thì không bắt được.
+Hỏng ở bất kỳ bước nào sau khi đã sửa file thì script tự hoàn tác: chép lại đúng byte `.env` và compose từ bản sao lưu, recreate gateway rồi thoát lỗi. `MODE` vẫn là `old`. Bị ngắt giữa chừng bằng Ctrl-C, `kill` hoặc rớt SSH (INT, TERM, HUP) cũng hoàn tác như vậy. Hoàn tác vẫn chạy hết kể cả khi terminal hay `| tee` đã chết. Chi tiết của bước hoàn tác được ghi vào `ev2-vm-<ngày>/revert.log`. Riêng `kill -9` thì không bắt được.
 
-`switch` từ chối chạy khi trạng thái đã lệch với `MODE=old`, tức là compose prod đã có dòng `# ev2-vm` hoặc gateway đã dùng pool VM. Mục đích là không ghi đè `pool-before.txt`, file mà rollback dùng để so. Gặp trường hợp này thì khôi phục `.env` và compose từ `~/secai-releases/ev2-vm-*/` bằng tay rồi chạy lại.
+`switch` từ chối chạy khi trạng thái đã lệch với `MODE=old`, tức là compose prod đã có dòng `# ev2-vm`, `.env` đã có `IAS_SERVER_POOL` khác rỗng, hoặc gateway đã dùng pool VM. Mục đích là không ghi đè `pool-before.txt`, file mà rollback dùng để so. Gặp trường hợp này thì khôi phục `.env` và compose từ `~/secai-releases/ev2-vm-*/` bằng tay rồi chạy lại.
 
 `release-prod.sh` vẫn chạy bình thường trên compose đã sửa, vì nó chỉ đổi dòng `image:`.
 
