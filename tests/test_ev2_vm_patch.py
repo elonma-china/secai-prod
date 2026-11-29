@@ -38,8 +38,16 @@ def compose_file(tmp_path: Path) -> Path:
     return p
 
 
+def test_env_apply_refuses_without_password(tmp_path: Path) -> None:
+    p = env_file(tmp_path)
+    res = run("env-apply", str(p))
+    assert res.returncode != 0 and "IAS_SERVER_PASSWORD" in res.stderr
+    assert p.read_text() == ENV  # không sinh mật khẩu mới (sẽ lệch VM đang chạy)
+
+
 def test_env_apply_three_keys_keeps_rest(tmp_path: Path) -> None:
     p = env_file(tmp_path)
+    assert run("ensure-password", str(p)).returncode == 0
     res = run("env-apply", str(p))
     assert res.returncode == 0, res.stderr
     after = p.read_text()
@@ -76,7 +84,7 @@ def test_env_never_prints_secret(tmp_path: Path) -> None:
 
 def test_env_revert(tmp_path: Path) -> None:
     p = env_file(tmp_path)
-    run("env-apply", str(p))
+    run("ensure-password", str(p)), run("env-apply", str(p))
     pw = kv(p.read_text())["IAS_SERVER_PASSWORD"]
     assert run("env-revert", str(p)).returncode == 0
     d = kv(p.read_text())
@@ -151,7 +159,7 @@ def test_revert_is_inverse(tmp_path: Path) -> None:
 
 def test_rollback_inverse_keeps_later_changes(tmp_path: Path) -> None:
     p = compose_file(tmp_path)
-    e = env_file(tmp_path)
+    e = env_file(tmp_path, ENV + "IAS_SERVER_PASSWORD=x1\n")
     run("compose-apply", str(p)), run("env-apply", str(e))
     p.write_text(p.read_text().replace("main-00000000-20261120", "main-11111111-20261130"))
     e.write_text(e.read_text().replace("QWEN_BASE_URL=http://10.0.0.1:1", "QWEN_BASE_URL=http://10.0.0.2:2"))

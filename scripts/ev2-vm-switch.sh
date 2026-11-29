@@ -66,9 +66,11 @@ ledger_guard() {
     [ "$n" = 0 ] || die "$n phiên exploit-v2 đang chạy (30 phút qua); chờ xong hoặc --force"
 }
 
-# Pool gateway đang dùng thật (Settings + _parse_pool), mount home VM, nhóm 10100. Gói secai_gateway và
-# secai_gateway.poc được thay bằng module rỗng: __init__ thật dựng cả app (DB, runner) chỉ để đọc pool.
-POOL_PY='import importlib.util,os,sys,types
+# Pool gateway đang dùng thật (Settings + _parse_pool), số slot gateway GỌI ĐƯỢC bằng Basic auth của chính nó
+# (ok=, GET /global/health 200, 5 s/slot, song song), mount home VM, nhóm 10100. Không in mật khẩu.
+# Gói secai_gateway và secai_gateway.poc được thay bằng module rỗng: __init__ thật dựng cả app (DB, runner).
+POOL_PY='import base64,importlib.util,os,sys,types,urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 r=importlib.util.find_spec("secai_gateway").submodule_search_locations[0]
 for n,d in (("secai_gateway",r),("secai_gateway.poc",os.path.join(r,"poc"))):
@@ -76,13 +78,19 @@ for n,d in (("secai_gateway",r),("secai_gateway.poc",os.path.join(r,"poc"))):
 from secai_gateway.config import get_settings
 from secai_gateway.poc.ias_pool import _parse_pool
 s=get_settings(); p=_parse_pool(s.ias_server_pool,s.ias_server_url)
-print("n=%d hosts=%s mounts=%d gid=%d"%(len(p),",".join(sorted({urlparse(x["url"]).hostname for x in p})),all(os.path.isdir(d) for d in ("/ias-pool-home-a","/ias-pool-home-b")),10100 in os.getgroups()))'
+h={"Authorization":"Basic "+base64.b64encode(("ias:"+s.ias_server_password).encode()).decode()} if s.ias_server_password else {}
+def ok(u):
+    try: return urllib.request.urlopen(urllib.request.Request(u.rstrip("/")+"/global/health",headers=h),timeout=5).status==200
+    except Exception: return False
+k=sum(ThreadPoolExecutor(24).map(ok,[x["url"] for x in p])) if p else 0
+print("n=%d hosts=%s ok=%d mounts=%d gid=%d"%(len(p),",".join(sorted({urlparse(x["url"]).hostname for x in p})),k,all(os.path.isdir(d) for d in ("/ias-pool-home-a","/ias-pool-home-b")),10100 in os.getgroups()))'
 pool_line() { docker exec "$GW" python -c "$POOL_PY"; }
-VM_POOL="n=24 hosts=vm-a,vm-b mounts=1 gid=1"
+VM_POOL="n=24 hosts=vm-a,vm-b ok=24 mounts=1 gid=1"
+shape() { sed -E 's/ ok=[0-9]+//' <<<"$1"; }  # hình dạng pool (bỏ số slot đang trả lời) để so pool-before
 
 health_sha() {
     curl -fsS -m 5 http://127.0.0.1:8131/health 2>/dev/null \
-        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("git_sha") or "")' 2>/dev/null || true
+        | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("git_sha") or "")' 2>/dev/null || true
 }
 wait_health() { for _ in $(seq 1 45); do [ "$(health_sha)" = "$1" ] && return 0; sleep 2; done; return 1; }
 recreate_gw() { (cd "$DOCKER_DIR" && docker compose -f "$COMPOSE" up -d --no-deps --no-build gateway); }
@@ -186,12 +194,13 @@ switch)
     [ -n "$VM_IMAGE" ] || die "chưa chạy up <sha> (không có VM_IMAGE trong $STATE)"
     [ "$MODE_NOW" != vm ] || die "đã ở MODE=vm"
     ! grep -q '# ev2-vm$' "$COMPOSE" || die "compose prod đã có dòng '# ev2-vm' dù MODE=old (switch dở?): khôi phục .env + compose từ $RELEASES/ev2-vm-*/ rồi chạy lại"
+    grep -q '^IAS_SERVER_PASSWORD=.' "$ENVF" || die ".env thiếu IAS_SERVER_PASSWORD (VM dùng mật khẩu tạo lúc up): chạy up <sha> lại, không tự sinh mật khẩu mới"
     ! grep -q '^IAS_SERVER_POOL=.' "$ENVF" || die ".env đã có IAS_SERVER_POOL khác rỗng dù MODE=old (switch dở?): khôi phục .env + compose từ $RELEASES/ev2-vm-*/ rồi chạy lại"
     take_lock
     ledger_guard
     sha0=$(health_sha); [ -n "$sha0" ] || die "/health :8131 không trả git_sha; không đổi gì"
     pool0=$(pool_line) || die "không đọc được pool hiện tại của gateway"
-    [ "$pool0" != "$VM_POOL" ] || die "gateway đã dùng pool VM dù MODE=old (switch dở?); xử lý tay, không ghi đè pool-before"
+    [ "$(shape "$pool0")" != "$(shape "$VM_POOL")" ] || die "gateway đã dùng pool VM dù MODE=old (switch dở?); xử lý tay, không ghi đè pool-before"
     probe_slots 3 || die "VM chưa đủ 24 slot; không đổi gì"
     backup switch
     mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"; priv "$STATE_DIR/pool-before.txt"; echo "$pool0" > "$STATE_DIR/pool-before.txt"
@@ -209,8 +218,9 @@ rollback)
     take_lock
     ledger_guard
     if [ "$RETIRED" = 1 ]; then
-        log "bật lại 25 service pentestcode* cũ, chờ healthy (≤ 180 s)"
-        (cd "$DOCKER_DIR" && docker compose -f "$COMPOSE" start "${OLD_SVCS[@]}")
+        # up (không phải start): container được tạo lại nếu .env đổi (QWEN_*), không chạy với LLM cũ đã chết.
+        log "bật lại 25 service pentestcode* cũ (up --no-deps --no-build), chờ healthy (≤ 180 s)"
+        (cd "$DOCKER_DIR" && docker compose -f "$COMPOSE" up -d --no-deps --no-build "${OLD_SVCS[@]}")
         old_healthy || die "pentestcode* cũ chưa healthy sau 180 s; gateway vẫn dùng VM, chưa đổi gì"
         RETIRED=0; save_state
     fi
@@ -222,7 +232,7 @@ rollback)
     recreate_gw || revert
     wait_health "$sha0" || revert
     got=$(pool_line) || revert
-    [ "$got" = "$want" ] || { log "pool gateway sau rollback: $got (trước switch: $want)"; revert; }
+    [ "$(shape "$got")" = "$(shape "$want")" ] || { log "pool gateway sau rollback: $got (trước switch: $want)"; revert; }
     trap - INT TERM HUP
     MODE_NOW=old; save_state
     echo "rollback OK: gateway về pool cũ ($got), git_sha $sha0. VM vẫn chạy, không dùng."

@@ -14,6 +14,7 @@ def test_dockerfile_self_contained():
     assert "docker-cli" not in df
     assert "COPY pentestcode/ /opt/pentestcode/" in df
     assert "bun install --frozen-lockfile" in df
+    assert "org.opencontainers.image.source=https://github.com/elonma-china/secai-prod" in df  # không kế thừa nhãn oven-sh/bun
 
 
 def test_engine_paths_rewritten_at_build_not_in_git():

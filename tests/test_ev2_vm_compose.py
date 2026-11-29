@@ -27,7 +27,7 @@ def test_vm_security():
         assert s["security_opt"] == STACK_VM["security_opt"]
         assert "ports" not in s
         assert not any("docker.sock" in v for v in s["volumes"])
-        assert s["mem_limit"] == "${VM_MEM_LIMIT:-24g}"
+        assert s["mem_limit"] == "${VM_MEM_LIMIT:-48g}"
         assert s["pids_limit"]
 
 
@@ -78,3 +78,5 @@ def test_vm_healthcheck_all_slots():
         assert "-u" in cmd and "OPENCODE_SERVER_PASSWORD" in cmd
         assert "/global/health" in cmd
         assert "|| exit 1" in cmd  # one failing slot fails the container
+        assert "curl -fsS -m 3 " in cmd  # 1 slot treo không kéo cả lượt quá timeout
+        assert s["healthcheck"]["timeout"] == "45s" and s["healthcheck"]["retries"] == 12 and s["healthcheck"]["interval"] == "10s"

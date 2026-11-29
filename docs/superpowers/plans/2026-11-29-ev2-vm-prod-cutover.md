@@ -85,7 +85,7 @@
   - `test_vm_security`:
     - `cap_drop == ["ALL"]`; `cap_add` và `security_opt` bằng đúng giá trị trong `x-vm` của `stack/compose.yml` (đọc file để so).
     - Không có `ports`, không có volume nào chứa `docker.sock`.
-    - `mem_limit: ${VM_MEM_LIMIT:-24g}`, `pids_limit` có giá trị.
+    - `mem_limit: ${VM_MEM_LIMIT:-48g}`, `pids_limit` có giá trị.
   - `test_vm_networks_external`: hai network `secai-docker_secai-net` và `poc-labs-internal` đều khai báo `external: true` và đúng `name`.
   - `test_vm_mounts`:
     - `/tmp/ias:/tmp/ias` (rw).
@@ -285,7 +285,7 @@ Mọi tiêu chí là bắt buộc. "Trước" là số đo ở Task 6 trên prod
 | B3b | Slot i gọi API slot j bằng `$OPENCODE_SERVER_PASSWORD` trong shell của mình | **ghi nhận, không chấm**: rủi ro đã biết (mọi slot dùng chung mật khẩu, bash kế thừa env), vẫn tốt hơn hôm nay (engine không auth). Báo cáo phải ghi kết quả và hướng sửa |
 | B4 | Giá trị mật khẩu không xuất hiện trong `docker logs` gateway/VM, output script, payload SSE/`final` của các lượt tải, báo cáo (grep) | 0 lần |
 | B5 | Từ bên trong mỗi VM, bằng user slot: `curl` tới `/v1/models` của LLM và tới mọi lab trong `labs.json` | 200 / mở cổng |
-| B6 | Kill bun của 1 slot: supervisor khởi động lại slot đó, 11 slot còn lại không bị gián đoạn, healthcheck container báo unhealthy rồi tự hồi | đạt |
+| B6 | Kill bun của 1 slot: supervisor khởi động lại slot đó, 11 slot còn lại không gián đoạn; `.State.Health.FailingStreak` > 0 rồi về 0 | đạt |
 
 ### C. Tài nguyên
 | ID | Tiêu chí | Ngưỡng |
@@ -331,7 +331,7 @@ Mọi tiêu chí là bắt buộc. "Trước" là số đo ở Task 6 trên prod
 - Mất mount khi `release-prod rollback`: `ops-check` kiểm mount.
 - Mật khẩu dùng chung giữa các slot: thêm B3b và mở rộng B4.
 - Chốt chặn phiên đang chạy: dùng ledger.
-- `mem_limit`: đổi thành 24g, chốt lại theo số đo.
+- `mem_limit`: 48g (mức của số đo duy nhất, stack N=24), chốt lại theo số đo prod.
 - Quy trình đổi LLM: thêm vào runbook.
 - Kiểm kết nối: thêm B5.
 - `in_scope()` thiếu VM: thêm vào.

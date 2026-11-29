@@ -20,8 +20,8 @@ x-vm: &vm
   cap_drop: [ALL]
   cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]   # supervisor tạo user + chạy engine bằng user riêng
   security_opt: ["no-new-privileges:true"]
-  # Giá trị cuối = 1,5 x đỉnh RSS đo được ở Task 7 (ghi trong báo cáo); 24g là mặc định tạm.
-  mem_limit: ${VM_MEM_LIMIT:-24g}
+  # 48g = mức đã chạy được ở số đo duy nhất (stack N=24); chốt lại theo 1,5 x đỉnh RSS đo ở prod.
+  mem_limit: ${VM_MEM_LIMIT:-48g}
   pids_limit: ${VM_PIDS_LIMIT:-16384}
   networks: [secai-net, poc-labs-internal]
   environment: &vmenv
@@ -39,9 +39,9 @@ x-vm: &vm
     ORCA_LOCAL_CONTEXT: ${QWEN_CONTEXT_WINDOW:-131072}
     NUCLEI_TEMPLATES: /srv/secai-data/poc-sources/nuclei-templates
   healthcheck:
-    test: ["CMD-SHELL", 'i=0; while [ $$i -lt $$VM_SLOTS ]; do curl -fsS -u "ias:$$OPENCODE_SERVER_PASSWORD" http://127.0.0.1:$$((VM_PORT_BASE + i))/global/health >/dev/null || exit 1; i=$$((i + 1)); done']
+    test: ["CMD-SHELL", 'i=0; while [ $$i -lt $$VM_SLOTS ]; do curl -fsS -m 3 -u "ias:$$OPENCODE_SERVER_PASSWORD" http://127.0.0.1:$$((VM_PORT_BASE + i))/global/health >/dev/null || exit 1; i=$$((i + 1)); done']
     interval: 10s
-    timeout: 20s
+    timeout: 45s   # 12 slot x curl -m 3
     retries: 12
     start_period: 60s
 

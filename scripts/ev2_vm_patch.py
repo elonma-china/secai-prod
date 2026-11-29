@@ -1,7 +1,7 @@
 """Sửa .env và docker-compose.yml prod theo dòng cho chuyển exploit-v2 sang 2 VM (có đảo ngược).
 
   ev2_vm_patch.py ensure-password <env>   # thêm IAS_SERVER_PASSWORD nếu chưa có (compose VM bắt buộc)
-  ev2_vm_patch.py env-apply <env>         # + IAS_SERVER_POOL=<pool.sh 12>, AGENT_POC_SOURCES_PATH
+  ev2_vm_patch.py env-apply <env>         # + IAS_SERVER_POOL=<pool.sh 12>, AGENT_POC_SOURCES_PATH (cần mật khẩu sẵn)
   ev2_vm_patch.py env-revert <env>        # IAS_SERVER_POOL= rỗng, gỡ AGENT_POC_SOURCES_PATH (giữ mật khẩu)
   ev2_vm_patch.py compose-apply <compose> # chèn mount + group_add vào gateway, 2 volume external
   ev2_vm_patch.py compose-revert <compose># gỡ đúng các dòng có hậu tố "# ev2-vm"
@@ -61,7 +61,10 @@ def env_apply(lines: list[str]) -> list[str]:
         die("pool.sh 12 không trả đúng 24 slot")
     lines = set_key(lines, "IAS_SERVER_POOL", pool)
     lines = set_key(lines, "AGENT_POC_SOURCES_PATH", SOURCES)
-    return ensure_password(lines)
+    # Mật khẩu chỉ do `up` (ensure-password) tạo: mật khẩu mới ở đây sẽ lệch với VM đang chạy → 24 slot trả 401.
+    if not any(x.startswith("IAS_SERVER_PASSWORD=") and x != "IAS_SERVER_PASSWORD=" for x in lines):
+        die("thiếu IAS_SERVER_PASSWORD trong .env (chạy ev2-vm-switch.sh up trước); không đổi gì")
+    return lines
 
 
 def env_revert(lines: list[str]) -> list[str]:

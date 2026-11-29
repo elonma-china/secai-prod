@@ -33,7 +33,6 @@ FIXTURE = ROOT / "tests" / "fixtures" / "secai-docker-compose.sample.yml"
 OLD = ["pentestcode"] + [f"pentestcode-{i}" for i in range(1, 25)]
 OLD_IMG = "secai-pentestcode:1.3.14-tools"
 PW = "f" * 64  # mật khẩu giả cố định để dò rò rỉ
-VM_OK = "n=24 hosts=vm-a,vm-b mounts=1 gid=1"
 
 DOCKER_EXT = r'''
 import urllib.parse
@@ -78,7 +77,9 @@ def _ev2_compose(a):
                 die(f"no such service: {svc}", 1)
             C[cn]["status"] = "running" if sub == "start" else "exited"
             continue
-        image = (svcs.get(svc) or {}).get("image") or os.environ.get("VM_IMAGE", "")
+        # VM: image từ ${VM_IMAGE}; service cũ vắng trong fixture rút gọn: giữ image container hiện có
+        image = (svcs.get(svc) or {}).get("image") or \
+            (os.environ.get("VM_IMAGE", "") if proj == "secai-ev2-vm" else C.get(cn, {}).get("image", ""))
         C.pop(cn, None)
         new_container(cn, image, "running", {"com.docker.compose.project": proj,
                                              "com.docker.compose.project.config_files": path})
@@ -116,7 +117,8 @@ def _ev2_exec(a):
         urls = [x.split("|")[0] for x in snap["pool"].split(",") if x] or \
             [f"http://pentestcode-{k}:4096" for k in range(1, 25)]
         hosts = ",".join(sorted({urllib.parse.urlparse(u).hostname for u in urls}))
-        print(f"n={len(urls)} hosts={hosts} mounts={int(snap['mounts'])} gid={int(snap['gid'])}")
+        ok = int(os.environ.get("FAKE_VM_POOL_OK", len(urls))) if hosts == "vm-a,vm-b" else len(urls)
+        print(f"n={len(urls)} hosts={hosts} ok={ok} mounts={int(snap['mounts'])} gid={int(snap['gid'])}")
     else:
         unsupported("exec code")
     sys.exit(0)
@@ -402,6 +404,26 @@ def test_switch_refuses_when_gateway_already_on_vm_pool(ev: EvSandbox) -> None:
     assert not (ev.releases / "ev2-vm" / "pool-before.txt").exists()
 
 
+def test_switch_reverts_when_gateway_cannot_auth_to_all_slots(ev: EvSandbox) -> None:
+    ev.up()
+    env0, comp0 = ev.envf.read_bytes(), ev.compose.read_bytes()
+    res = ev.run("switch", "--yes", FAKE_VM_POOL_OK="23")  # vd. .env có mật khẩu khác VM → slot trả 401
+    assert res.returncode != 0 and "ok=23" in res.stderr and "hoàn tác" in res.stderr
+    assert ev.envf.read_bytes() == env0 and ev.compose.read_bytes() == comp0
+    assert len(gw_ups(ev)) == 2 and ev.state_kv()["MODE"] == "old"
+
+
+def test_switch_refuses_when_env_has_no_password(ev: EvSandbox) -> None:
+    ev.up()
+    ev.envf.write_text("".join(x + "\n" for x in ev.envf.read_text().splitlines() if not x.startswith("IAS_SERVER_PASSWORD=")))
+    env0, comp0 = ev.envf.read_bytes(), ev.compose.read_bytes()
+    res = ev.run("switch", "--yes")
+    assert res.returncode != 0 and "IAS_SERVER_PASSWORD" in res.stderr
+    assert ev.envf.read_bytes() == env0 and ev.compose.read_bytes() == comp0
+    assert "IAS_SERVER_PASSWORD=" not in ev.envf.read_text()
+    assert not gw_ups(ev) and not ev.execs()
+
+
 def test_switch_requires_yes_and_up(ev: EvSandbox) -> None:
     res = ev.run("switch")
     assert res.returncode != 0 and "--yes" in res.stderr
@@ -464,7 +486,7 @@ def test_rollback_not_retired(ev: EvSandbox) -> None:
     assert ev.compose.read_bytes() == ev.before_compose
     assert ev.envf.read_bytes() == ev.before_env  # mật khẩu đã có từ lúc up, giữ nguyên
     assert len(gw_ups(ev)) == 1
-    assert not [a for a in ev.docker_calls() if a[:1] == ["compose"] and "start" in a]
+    assert not [a for a in ev.docker_calls() if a[:1] == ["compose"] and "pentestcode-24" in a]
     assert ev.load()["containers"]["secai-docker-gateway"]["snap"]["pool"] == ""
     assert max(idx(ev, lambda x: is_exec(x, "_parse_pool"))) > gw_ups(ev)[0]  # pool kiểm lại sau recreate
     assert ev.state_kv()["MODE"] == "old"
@@ -507,10 +529,11 @@ def test_rollback_retired_starts_old_first(ev: EvSandbox) -> None:
     ev.docker_log.write_text(""), ev.seq_log.write_text("")
     res = ev.run("rollback", "--yes")
     assert res.returncode == 0, res.stderr + res.stdout
-    start = idx(ev, lambda x: x[:2] == ["docker", "compose"] and "start" in x)
+    # up (không phải start): container cũ được tạo lại theo .env hiện tại (QWEN_* có thể đã đổi)
+    start = idx(ev, lambda x: x == ["docker", "compose", "-f", str(ev.compose), "up", "-d", "--no-deps", "--no-build", *OLD])
     healthy = idx(ev, lambda x: x[:3] == ["docker", "inspect", "--format"])
     up = gw_ups(ev)
-    assert len(start) == 1 and ev.sequence()[start[0]][-25:] == OLD
+    assert len(start) == 1 and not idx(ev, lambda x: x[:2] == ["docker", "compose"] and "start" in x)
     assert start[0] < min(healthy) and max(healthy) < up[0]
     assert all(c["status"] == "running" for n, c in ev.load()["containers"].items() if n.startswith("secai-docker-pentestcode"))
     assert ev.compose.read_bytes() == ev.before_compose
@@ -617,10 +640,33 @@ def test_ledger_snippet_counts_only_unfinished_recent_runs(snippets: dict[str, s
     assert missing.returncode != 0  # không có DB → lỗi → script từ chối (fail closed)
 
 
-def test_pool_snippet_runs_against_real_settings(snippets: dict[str, str], tmp_path: Path) -> None:
-    pool = subprocess.run(["bash", str(ROOT / "stack" / "lib" / "pool.sh"), "12"], capture_output=True, text=True).stdout.strip()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("IAS_")}
-    env.update(PYTHONPATH=str(ROOT / "src"), IAS_SERVER_POOL=pool)
-    out = subprocess.run([sys.executable, "-c", snippets["pool"]], env=env, cwd=tmp_path, capture_output=True, text=True)
+@pytest.mark.parametrize("password,want_ok", [(PW, 3), ("sai-mat-khau", 0)])
+def test_pool_snippet_checks_gateway_auth_to_each_slot(snippets: dict[str, str], tmp_path: Path,
+                                                       password: str, want_ok: int) -> None:
+    """Chạy đoạn pool thật (src thật) với 3 slot giả trên 127.0.0.1: 200 chỉ khi Basic ias:<PW>, ngược lại 401."""
+    import base64
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    good = "Basic " + base64.b64encode(f"ias:{PW}".encode()).decode()
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200 if self.path == "/global/health" and self.headers.get("Authorization") == good else 401)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_address[1]
+        pool = ",".join(f"http://127.0.0.1:{port}|/ias-pool-home-a/slot{i}" for i in (1, 2, 3))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("IAS_")}
+        env.update(PYTHONPATH=str(ROOT / "src"), IAS_SERVER_POOL=pool, IAS_SERVER_PASSWORD=password)
+        out = subprocess.run([sys.executable, "-c", snippets["pool"]], env=env, cwd=tmp_path, capture_output=True,
+                             text=True, timeout=60)
+    finally:
+        srv.shutdown()
     assert out.returncode == 0, out.stderr
-    assert out.stdout.strip().startswith("n=24 hosts=vm-a,vm-b mounts=")
+    assert out.stdout.strip().startswith(f"n=3 hosts=127.0.0.1 ok={want_ok} mounts=")
+    assert password not in out.stdout + out.stderr

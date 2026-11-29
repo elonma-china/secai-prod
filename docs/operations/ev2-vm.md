@@ -13,7 +13,7 @@ scripts/ev2-vm-switch.sh retire --yes [--force]
 - **Chốt chặn ledger**: `switch`, `rollback`, `retire` (và `up` khi đã `MODE=vm`) đọc `tool_audit` trong `gateway.db` (đọc trong container gateway). Có `exploit_v2_http` trong 30 phút qua mà chưa có `exploit_v2_final` cùng `run_id` thì từ chối. Không đọc được ledger cũng từ chối. `--force` bỏ qua chốt này.
 - **Trạng thái**: `~/secai-releases/ev2-vm/state.env` gồm `VM_IMAGE`, `SOURCE_SHA`, `MODE=vm|old`, `RETIRED=0|1`.
 - **Sao lưu**: `.env` và `docker-compose.yml` prod được chép vào `~/secai-releases/ev2-vm-<yyyymmdd>/` (thư mục 700, file 600) trước mỗi lần sửa.
-- **Mật khẩu**: `IAS_SERVER_PASSWORD` được sinh một lần vào `.env` prod. Script không in mật khẩu, kể cả khi lỗi.
+- **Mật khẩu**: `IAS_SERVER_PASSWORD` chỉ được `up` sinh, một lần, vào `.env` prod. `switch` không tự sinh mật khẩu mới: nếu `.env` thiếu (ví dụ vừa khôi phục từ bản sao lưu cũ hơn lần `up`) thì từ chối. Script không in mật khẩu, kể cả khi lỗi.
 
 ## 1. up: dựng 2 VM
 
@@ -48,9 +48,10 @@ scripts/ev2-vm-switch.sh switch --yes
 
 Thứ tự: lock → chốt chặn ledger → đọc `git_sha` từ `/health` :8131 và pool hiện tại → kiểm lại 24 slot → sao lưu → sửa `.env` → sửa compose → `docker compose up -d --no-deps --no-build gateway` → chờ `/health` trả đúng `git_sha` cũ → kiểm trong gateway.
 
-Bước kiểm trong gateway phải ra đúng `n=24 hosts=vm-a,vm-b mounts=1 gid=1`, nghĩa là:
+Bước kiểm trong gateway phải ra đúng `n=24 hosts=vm-a,vm-b ok=24 mounts=1 gid=1`, nghĩa là:
 
 - có 24 slot, host là `vm-a` hoặc `vm-b`;
+- từ trong gateway, cả 24 slot trả 200 cho `GET /global/health` bằng Basic auth của chính gateway (`ok=24`; timeout 5 s mỗi slot). Mật khẩu lệch với VM sẽ ra 401 và `ok` nhỏ hơn 24, khi đó script tự hoàn tác;
 - có mount `/ias-pool-home-a` và `/ias-pool-home-b`;
 - có nhóm 10100.
 
@@ -72,7 +73,7 @@ scripts/ev2-vm-switch.sh rollback --yes
 ```
 
 - **Chưa retire** (≤ 60 s): gỡ các dòng `# ev2-vm` khỏi compose. Trong `.env`, đặt `IAS_SERVER_POOL=` rỗng và gỡ `AGENT_POC_SOURCES_PATH`. Sau đó recreate gateway, chờ `/health` trả đúng `git_sha`, rồi kiểm pool gateway khớp pool trước switch (24 slot `pentestcode-1..24`).
-- **Đã retire** (≤ 180 s): trước tiên chạy `docker compose start` cho 25 service `pentestcode*` và chờ tất cả healthy, tối đa 180 s. Có container không lên thì dừng ở đây, gateway vẫn dùng VM. Đủ healthy thì làm tiếp như trường hợp chưa retire.
+- **Đã retire** (≤ 180 s): trước tiên chạy `docker compose up -d --no-deps --no-build` cho 25 service `pentestcode*` (không dùng `start`, để container được tạo lại theo `.env` hiện tại nếu `QWEN_*` đã đổi) và chờ tất cả healthy, tối đa 180 s. Có container không lên thì dừng ở đây, gateway vẫn dùng VM. Đủ healthy thì làm tiếp như trường hợp chưa retire.
 
 Trước khi đảo, rollback sao lưu `.env` và compose đang chạy (đã patch). Hỏng sau khi đã sửa file, hoặc bị ngắt bằng INT, TERM hay HUP, thì script quay lại đúng bản đó, recreate gateway, và `MODE` vẫn là `vm`.
 
@@ -87,6 +88,11 @@ scripts/ev2-vm-switch.sh retire --yes
 ```
 
 Trước khi dừng, script kiểm trong gateway rằng pool đang dùng thật đúng là 24 slot VM. Nếu không đúng thì từ chối, kể cả khi state ghi `MODE=vm`. Sau đó lệnh này chỉ chạy `docker compose stop` cho 25 service `pentestcode*`. Không có `rm`, `down` hay `rmi`, nên container, image và volume `pentestcode-pool-*` còn nguyên để rollback.
+
+## Lưu ý
+
+- **File trong `/tmp/ias`**: supervisor đặt setgid nhóm 10100 cho `/tmp/ias`, nên file *tạo mới* trong đó thuộc nhóm 10100 và gateway đọc được. File được `mv` hoặc `cp -p` từ nơi khác vào thì giữ nhóm riêng của slot, nên gateway có thể không đọc được. Kiểm D2 sẽ cho thấy lỗi này.
+- **Chạy lại `up` cùng SHA trong cùng ngày** sẽ gắn lại đúng tên tag image cũ (`secai-pentestcode-vm:<sha8>-<ngày>`). Khi đó bản "VM cũ" dùng để quay lại khi probe hỏng không phải là một image khác: quay lại chỉ khôi phục compose copy và `SOURCE_SHA`, image vẫn là bản vừa build.
 
 ## 5. Dọn sau 3 ngày
 
