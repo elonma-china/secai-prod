@@ -97,7 +97,8 @@ probe_slots() {  # số lần thử tối đa (chung cho 24 slot, cách 2 s)
         base=${vm#*:}
         for p in $(seq "$base" $((base + 11))); do
             until docker exec "secai-ev2-vm-${vm%%:*}" sh -c "$PROBE" sh "$p" >/dev/null 2>&1; do
-                left=$((left - 1)); [ "$left" -gt 0 ] || die "slot secai-ev2-vm-${vm%%:*}:$p chưa đạt (cần 200 có auth, 401 không auth)"
+                left=$((left - 1))
+                [ "$left" -gt 0 ] || { log "slot secai-ev2-vm-${vm%%:*}:$p chưa đạt (cần 200 có auth, 401 không auth)"; return 1; }
                 sleep 2
             done
         done
@@ -112,7 +113,23 @@ backup() {  # tag → ENV_BAK, COMPOSE_BAK (600) trong ev2-vm-<ngày> (700)
     log "sao lưu: $ENV_BAK, $COMPOSE_BAK"
 }
 restore() {  # cp vào file có sẵn: giữ mode + inode của file prod
-    cp --preserve=timestamps "$ENV_BAK" "$ENVF"; cp --preserve=timestamps "$COMPOSE_BAK" "$COMPOSE"
+    cp --preserve=timestamps "$ENV_BAK" "$ENVF" && cp --preserve=timestamps "$COMPOSE_BAK" "$COMPOSE"
+}
+# Hoàn tác switch/rollback dở: .env + compose về bản sao lưu vừa chụp, recreate gateway. Gọi qua `|| revert`
+# hoặc trap INT/TERM/HUP (SSH rớt giữa chừng). Bỏ qua tín hiệu trong lúc hoàn tác.
+revert() {
+    trap '' INT TERM HUP
+    log "LỖI sau khi đổi → hoàn tác .env + compose từ bản sao lưu, recreate gateway"
+    restore || die "restore lỗi, sao lưu: $BK"
+    recreate_gw || true
+    wait_health "$sha0" || log "CẢNH BÁO: /health vẫn sai sau hoàn tác, xem log gateway"
+    die "$MODE thất bại, đã hoàn tác (sao lưu: $BK; MODE vẫn $MODE_NOW)"
+}
+vm_up() { VM_IMAGE=$1 docker compose -p secai-ev2-vm --env-file "$ENVF" -f "$VM_COMPOSE" up -d; }
+check_vm_gateway() {  # sau recreate: cùng git_sha, đúng 24 slot VM
+    wait_health "$sha0" || { log "/health :8131 không về git_sha $sha0"; return 1; }
+    local got; got=$(pool_line) || return 1
+    [ "$got" = "$VM_POOL" ] || { log "pool gateway: $got (cần $VM_POOL)"; return 1; }
 }
 
 old_healthy() {
@@ -136,39 +153,50 @@ up)
     [[ "$tag" =~ ^secai-pentestcode-vm:${full:0:8}-[0-9]{8}$ ]] || die "build.sh trả tag lạ"
     take_lock
     load_state
-    [ "$MODE_NOW" != vm ] || ledger_guard  # recreate VM đang phục vụ cắt mọi phiên exploit-v2
+    if [ "$MODE_NOW" = vm ]; then  # VM đang phục vụ: recreate cắt mọi phiên exploit-v2, hỏng thì quay lại bản cũ
+        ledger_guard
+        sha0=$(health_sha); [ -n "$sha0" ] || die "/health :8131 không trả git_sha; không đổi gì"
+        PREV_IMAGE=$VM_IMAGE; PREV_SHA=$SOURCE_SHA; PREV_COMPOSE=$STATE_DIR/compose.yml.prev
+        install -m 600 "$VM_COMPOSE" "$PREV_COMPOSE"
+    fi
     mkdir -p "$VM_DIR"
     git -C "$REPO" show "$full:deploy/ev2-vm/compose.yml" > "$VM_COMPOSE"
     echo "$full" > "$VM_DIR/SOURCE_SHA"
     if ! grep -q '^IAS_SERVER_PASSWORD=.' "$ENVF"; then backup up; patch ensure-password "$ENVF"; fi
-    VM_IMAGE=$tag docker compose -p secai-ev2-vm --env-file "$ENVF" -f "$VM_COMPOSE" up -d
-    VM_IMAGE=$tag; SOURCE_SHA=$full; save_state
+    vm_up "$tag" || true  # lỗi compose cũng đi qua nhánh probe/quay lại bên dưới
     log "chờ 24 slot (≤ 180 s)"
-    probe_slots 90
-    echo "up OK: $tag (MODE=$MODE_NOW; bước tiếp: switch --yes)"
+    if ! probe_slots 90; then
+        [ "$MODE_NOW" = vm ] || die "VM $tag chưa đủ 24 slot (gateway chưa dùng VM, không ảnh hưởng prod)"
+        log "VM mới hỏng → quay lại $PREV_IMAGE (compose + SOURCE_SHA cũ)"
+        cp "$PREV_COMPOSE" "$VM_COMPOSE"; echo "$PREV_SHA" > "$VM_DIR/SOURCE_SHA"
+        vm_up "$PREV_IMAGE" || true
+        probe_slots 90 || log "CẢNH BÁO: VM bản cũ cũng chưa đủ 24 slot; cân nhắc rollback --yes"
+        die "up $tag thất bại, VM đã quay lại $PREV_IMAGE"
+    fi
+    VM_IMAGE=$tag; SOURCE_SHA=$full; save_state
+    if [ "$MODE_NOW" = vm ]; then  # gateway nhận lại .env (QWEN_* mới), vẫn dưới lock
+        recreate_gw && check_vm_gateway || die "VM $tag OK nhưng gateway sau recreate sai; kiểm log hoặc rollback --yes"
+    fi
+    echo "up OK: $tag (MODE=$MODE_NOW)"
     ;;
 switch)
     need_yes; load_state
     [ -n "$VM_IMAGE" ] || die "chưa chạy up <sha> (không có VM_IMAGE trong $STATE)"
     [ "$MODE_NOW" != vm ] || die "đã ở MODE=vm"
+    ! grep -q '# ev2-vm$' "$COMPOSE" || die "compose prod đã có dòng '# ev2-vm' dù MODE=old (switch dở?): khôi phục .env + compose từ $RELEASES/ev2-vm-*/ rồi chạy lại"
     take_lock
     ledger_guard
     sha0=$(health_sha); [ -n "$sha0" ] || die "/health :8131 không trả git_sha; không đổi gì"
     pool0=$(pool_line) || die "không đọc được pool hiện tại của gateway"
-    probe_slots 3
+    [ "$pool0" != "$VM_POOL" ] || die "gateway đã dùng pool VM dù MODE=old (switch dở?); xử lý tay, không ghi đè pool-before"
+    probe_slots 3 || die "VM chưa đủ 24 slot; không đổi gì"
     backup switch
     mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"; priv "$STATE_DIR/pool-before.txt"; echo "$pool0" > "$STATE_DIR/pool-before.txt"
-    revert() {
-        log "LỖI sau khi đổi → hoàn tác .env + compose từ bản sao lưu, recreate gateway"
-        restore; recreate_gw || true
-        wait_health "$sha0" || log "CẢNH BÁO: /health vẫn sai sau hoàn tác, xem log gateway"
-        die "switch thất bại, đã hoàn tác (sao lưu: $BK)"
-    }
+    trap revert INT TERM HUP
     { patch env-apply "$ENVF" && patch compose-apply "$COMPOSE"; } || revert
     recreate_gw || revert
-    wait_health "$sha0" || revert
-    got=$(pool_line) || revert
-    [ "$got" = "$VM_POOL" ] || { log "pool gateway: $got (cần $VM_POOL)"; revert; }
+    check_vm_gateway || revert
+    trap - INT TERM HUP
     MODE_NOW=vm; save_state
     echo "switch OK: gateway dùng 24 slot VM ($VM_IMAGE), git_sha $sha0. Rollback: $0 rollback --yes"
     ;;
@@ -184,13 +212,15 @@ rollback)
         RETIRED=0; save_state
     fi
     sha0=$(health_sha); [ -n "$sha0" ] || die "/health :8131 không trả git_sha; không đổi gì"
-    backup rollback
-    patch env-revert "$ENVF"; patch compose-revert "$COMPOSE"
-    recreate_gw || die "recreate gateway lỗi (sao lưu trước rollback: $BK)"
-    wait_health "$sha0" || die "/health sai sau rollback (sao lưu: $BK)"
-    got=$(pool_line) || die "không đọc được pool gateway sau rollback"
-    want=$(cat "$STATE_DIR/pool-before.txt" 2>/dev/null || true)
-    [ "$got" = "$want" ] || die "pool gateway sau rollback: $got (trước switch: $want)"
+    want=$(cat "$STATE_DIR/pool-before.txt" 2>/dev/null) || die "thiếu $STATE_DIR/pool-before.txt; không đổi gì"
+    backup rollback  # bản đang chạy (đã patch): hỏng thì quay lại đúng nó
+    trap revert INT TERM HUP
+    { patch env-revert "$ENVF" && patch compose-revert "$COMPOSE"; } || revert
+    recreate_gw || revert
+    wait_health "$sha0" || revert
+    got=$(pool_line) || revert
+    [ "$got" = "$want" ] || { log "pool gateway sau rollback: $got (trước switch: $want)"; revert; }
+    trap - INT TERM HUP
     MODE_NOW=old; save_state
     echo "rollback OK: gateway về pool cũ ($got), git_sha $sha0. VM vẫn chạy, không dùng."
     ;;
@@ -200,6 +230,8 @@ retire)
     [ "$RETIRED" = 0 ] || { echo "đã retire từ trước"; exit 0; }
     take_lock
     ledger_guard
+    got=$(pool_line) || die "không đọc được pool gateway"
+    [ "$got" = "$VM_POOL" ] || die "gateway không dùng pool VM ($got); không stop pool cũ"
     (cd "$DOCKER_DIR" && docker compose -f "$COMPOSE" stop "${OLD_SVCS[@]}")
     RETIRED=1; save_state
     echo "retire OK: 25 service pentestcode* đã stop (container + volume còn nguyên). Rollback ≤ 180 s."

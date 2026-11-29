@@ -101,7 +101,8 @@ def _ev2_exec(a):
     if name not in C or C[name]["status"] != "running":
         die(f"Error response from daemon: container {name} is not running", 1)
     if name.startswith("secai-ev2-vm-"):
-        sys.exit(1 if cmd[-1] in os.environ.get("FAKE_SLOT_DOWN", "").split(",") else 0)
+        down = cmd[-1] in os.environ.get("FAKE_SLOT_DOWN", "").split(",")
+        sys.exit(1 if down or os.environ.get("FAKE_SLOT_DOWN_IMAGE") == C[name]["image"] else 0)
     if name != "secai-docker-gateway" or cmd[:2] != ["python", "-c"]:
         unsupported("exec target")
     code = cmd[2]
@@ -186,6 +187,17 @@ class EvSandbox(Sandbox):
     def all_logs(self) -> str:
         return self.docker_log.read_text() + self.curl_log.read_text() + self.seq_log.read_text() + self.git_log.read_text()
 
+    def set_gateway_pool(self, vm: bool) -> None:
+        st = self.load()
+        pool = subprocess.run(["bash", str(ROOT / "stack" / "lib" / "pool.sh"), "12"], capture_output=True, text=True).stdout.strip()
+        st["containers"]["secai-docker-gateway"]["snap"] = {"pool": pool if vm else "", "mounts": vm, "gid": vm}
+        self.state_file.write_text(json.dumps(st))
+
+    def term_on_first_sleep(self) -> None:
+        """sleep giả gửi SIGTERM cho script ở lần gọi đầu (mô phỏng SSH rớt giữa vòng chờ)."""
+        mark = self.root / "term-sent"
+        self._stub("sleep", f'#!/bin/sh\n[ -e "{mark}" ] || {{ : > "{mark}"; kill -TERM $PPID; }}\nexit 0\n')
+
     def up(self) -> None:
         res = self.run("up", self.c3)
         assert res.returncode == 0, res.stderr + res.stdout
@@ -265,6 +277,41 @@ def test_up_when_serving_vm_checks_ledger(ev: EvSandbox) -> None:
     assert not [a for a in ev.docker_calls() if a[:1] == ["compose"]]
 
 
+def test_up_in_vm_mode_recreates_gateway_under_lock_and_checks_pool(ev: EvSandbox) -> None:
+    ev.switched()
+    res = ev.run("up", ev.c3)
+    assert res.returncode == 0, res.stderr + res.stdout
+    vm_up = idx(ev, lambda x: x[:4] == ["docker", "compose", "-p", "secai-ev2-vm"])
+    up = gw_ups(ev)
+    pool = idx(ev, lambda x: is_exec(x, "_parse_pool"))
+    health = idx(ev, lambda x: x == ["curl", "http://127.0.0.1:8131/health"])
+    assert len(vm_up) == 1 and len(up) == 1
+    assert min(health) < vm_up[0] < up[0] < max(health) < max(pool)
+    assert ev.state_kv()["MODE"] == "vm"
+    with open(ev.releases / "gateway-deploy.lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert "lock" in ev.run("up", ev.c3).stderr
+
+
+def test_up_in_vm_mode_restores_previous_vm_when_probe_fails(ev: EvSandbox) -> None:
+    ev.switched()
+    copy = ev.docker_dir / "ev2-vm" / "compose.yml"
+    old_copy = copy.read_bytes()
+    f = ev.repo / "deploy" / "ev2-vm" / "compose.yml"
+    f.write_text(f.read_text() + "# bản mới\n")
+    c4 = ev._commit("feat: compose VM mới")
+    sh(REAL_GIT, "push", "-q", "origin", "main", cwd=ev.repo, env=ev.genv)
+    new_tag = f"secai-pentestcode-vm:{c4[:8]}-{ev.today}"
+    res = ev.run("up", c4, FAKE_SLOT_DOWN_IMAGE=new_tag)
+    assert res.returncode != 0 and "quay lại" in res.stderr
+    cs = ev.load()["containers"]
+    assert cs["secai-ev2-vm-a"]["image"] == cs["secai-ev2-vm-b"]["image"] == ev.vm_tag
+    assert copy.read_bytes() == old_copy
+    assert (ev.docker_dir / "ev2-vm" / "SOURCE_SHA").read_text().strip() == ev.c3
+    assert ev.state_kv()["VM_IMAGE"] == ev.vm_tag and ev.state_kv()["SOURCE_SHA"] == ev.c3
+    assert not gw_ups(ev)
+
+
 # ------------------------------------------------------------------ switch
 def test_switch_order(ev: EvSandbox) -> None:
     ev.up()
@@ -295,6 +342,36 @@ def test_switch_order(ev: EvSandbox) -> None:
     assert pw not in res.stdout + res.stderr + ev.all_logs()
     for p in baks:
         assert pw not in p.name
+
+
+def test_switch_reverts_on_signal(ev: EvSandbox) -> None:
+    ev.up()
+    env0, comp0 = ev.envf.read_bytes(), ev.compose.read_bytes()
+    ev.term_on_first_sleep()
+    res = ev.run("switch", "--yes", FAKE_HEALTH_BAD_UPS="1")  # health chưa lên → vòng chờ gọi sleep → TERM
+    assert res.returncode != 0 and "hoàn tác" in res.stderr
+    assert ev.envf.read_bytes() == env0 and ev.compose.read_bytes() == comp0
+    assert len(gw_ups(ev)) == 2 and ev.state_kv()["MODE"] == "old"
+
+
+def test_switch_refuses_when_compose_already_patched(ev: EvSandbox) -> None:
+    ev.up()
+    subprocess.run([sys.executable, "-I", str(PATCH), "compose-apply", str(ev.compose)], check=True, capture_output=True)
+    comp = ev.compose.read_bytes()
+    res = ev.run("switch", "--yes")
+    assert res.returncode != 0 and "# ev2-vm" in res.stderr
+    assert ev.compose.read_bytes() == comp and not gw_ups(ev) and not ev.execs()
+    assert not (ev.releases / "ev2-vm" / "pool-before.txt").exists()
+
+
+def test_switch_refuses_when_gateway_already_on_vm_pool(ev: EvSandbox) -> None:
+    ev.up()
+    ev.set_gateway_pool(vm=True)
+    comp0 = ev.compose.read_bytes()
+    res = ev.run("switch", "--yes")
+    assert res.returncode != 0 and "pool VM" in res.stderr
+    assert ev.compose.read_bytes() == comp0 and not gw_ups(ev)
+    assert not (ev.releases / "ev2-vm" / "pool-before.txt").exists()
 
 
 def test_switch_requires_yes_and_up(ev: EvSandbox) -> None:
@@ -365,6 +442,26 @@ def test_rollback_not_retired(ev: EvSandbox) -> None:
     assert ev.state_kv()["MODE"] == "old"
 
 
+def test_rollback_auto_revert_on_bad_health(ev: EvSandbox) -> None:
+    ev.switched()  # recreate gateway lần 1
+    env1, comp1 = ev.envf.read_bytes(), ev.compose.read_bytes()
+    res = ev.run("rollback", "--yes", FAKE_HEALTH_BAD_UPS="2")
+    assert res.returncode != 0 and "hoàn tác" in res.stderr
+    assert ev.envf.read_bytes() == env1 and ev.compose.read_bytes() == comp1
+    assert len(gw_ups(ev)) == 2
+    assert ev.load()["containers"]["secai-docker-gateway"]["snap"]["mounts"] is True
+    assert ev.state_kv()["MODE"] == "vm"
+
+
+def test_rollback_reverts_on_signal(ev: EvSandbox) -> None:
+    ev.switched()
+    env1, comp1 = ev.envf.read_bytes(), ev.compose.read_bytes()
+    ev.term_on_first_sleep()
+    res = ev.run("rollback", "--yes", FAKE_HEALTH_BAD_UPS="2")
+    assert res.returncode != 0 and "hoàn tác" in res.stderr
+    assert ev.envf.read_bytes() == env1 and ev.compose.read_bytes() == comp1 and ev.state_kv()["MODE"] == "vm"
+
+
 def test_rollback_retired_starts_old_first(ev: EvSandbox) -> None:
     ev.switched()
     assert ev.run("retire", "--yes").returncode == 0
@@ -408,6 +505,15 @@ def test_retire_only_stops_never_rm(ev: EvSandbox) -> None:
     assert all(cs[f"secai-docker-{n}"]["status"] == "exited" for n in OLD)
     assert cs["secai-docker-gateway"]["status"] == "running" and cs["secai-ev2-vm-a"]["status"] == "running"
     assert ev.state_kv()["RETIRED"] == "1"
+
+
+def test_retire_refuses_when_gateway_not_on_vm_pool(ev: EvSandbox) -> None:
+    ev.switched()
+    ev.set_gateway_pool(vm=False)  # MODE=vm nhưng gateway thực tế đang dùng pool cũ
+    res = ev.run("retire", "--yes")
+    assert res.returncode != 0 and "pool VM" in res.stderr
+    assert not [a for a in ev.docker_calls() if a[:1] == ["compose"]]
+    assert ev.state_kv()["RETIRED"] == "0"
 
 
 def test_retire_refuses_unless_mode_vm(ev: EvSandbox) -> None:
