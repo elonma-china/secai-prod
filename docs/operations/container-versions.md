@@ -31,7 +31,8 @@ Catalog hiện có:
 | `review-frontend` | `secai-review-frontend` | prod | làm tay |
 | `review-canary` | `secai-review-canary` | canary | làm tay |
 | `translation-converter` | `secai-translation-converter` | prod | làm tay; đang là `docker run` tay, không compose |
-| `pentestcode-pool` | `secai-docker-pentestcode`, `-1`..`-24` | dependency | làm tay, compose `secai-docker` |
+| `pentestcode-pool` | `secai-docker-pentestcode`, `-1`..`-24` | dependency | làm tay, compose `secai-docker`; sau `ev2-vm-switch.sh retire` chỉ còn dừng, giữ để rollback |
+| `pentestcode-vm` | `secai-ev2-vm-a`, `secai-ev2-vm-b` (2 × 12 slot) | dependency | `scripts/ev2-vm-switch.sh up <sha>` / `switch --yes` / `rollback --yes`, xem [ev2-vm.md](ev2-vm.md) |
 | `qdrant`, `neo4j`, `redis`, `elasticsearch` | `secai-docker-qdrant`, `-neo4j`, `-redis`, `-es` | dependency | làm tay, compose `secai-docker` |
 | `dev-stacks` | `secai-gw-dev-*` | dev | `scripts/dev.sh`; chỉ hiện khi hỏi (`--role dev` hoặc `all`) |
 

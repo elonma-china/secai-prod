@@ -65,6 +65,15 @@
       "rollback": "làm tay: đặt lại tag image cũ trong compose secai-docker, up --no-deps --no-build các service pentestcode"
     },
     {
+      "id": "pentestcode-vm",
+      "title": "2 VM exploit-v2 × 12 slot (compose project secai-ev2-vm, thay pool pentestcode)",
+      "containers": ["secai-ev2-vm-a", "secai-ev2-vm-b"],
+      "role": "dependency",
+      "built_from_repo": true,
+      "upgrade": "scripts/ev2-vm-switch.sh up <sha trên origin/main>; lần đầu thêm switch --yes (docs/operations/ev2-vm.md)",
+      "rollback": "scripts/ev2-vm-switch.sh rollback --yes (gateway về pool pentestcode cũ); đổi image VM: up <sha cũ>"
+    },
+    {
       "id": "qdrant",
       "title": "Qdrant (vector DB)",
       "containers": ["secai-docker-qdrant"],
