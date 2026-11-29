@@ -193,3 +193,59 @@ def test_sweeper_loop_sweeps_every_slot(monkeypatch):
     monkeypatch.setattr(sup.stop, "wait", lambda t: next(waits))
     sup.sweeper()
     assert seen == [(f"/r/slot{i}", 20000 + i, 10100) for i in (1, 2, 3)]
+
+
+# ---- VM_SHARED_TMP: /tmp/ias dùng chung với gateway (setgid + sticky) ----
+def test_shared_tmp_setgid_10100(monkeypatch, tmp_path):
+    sup = _load(monkeypatch)
+    d = tmp_path / "ias"
+    chowned = []
+    monkeypatch.setattr(sup.os, "chown", lambda p, u, g: chowned.append((str(p), u, g)))
+    sup.setup_shared_tmp(str(d), 10100)  # tạo thư mục nếu chưa có
+    assert chowned == [(str(d), -1, 10100)]
+    assert _mode(d) == 0o3777
+
+
+def test_shared_tmp_unset_noop(monkeypatch, tmp_path):
+    sup = _load(monkeypatch)
+    monkeypatch.delenv("VM_SHARED_TMP", raising=False)
+    assert sup.SHARED_TMP == ""
+    called = []
+    monkeypatch.setattr(sup, "setup_shared_tmp", lambda *a: called.append(a))
+    monkeypatch.setattr(sup.os, "makedirs", lambda *a, **k: None)
+    monkeypatch.setattr(sup.os, "chmod", lambda *a: None)
+    monkeypatch.setattr(sup.threading, "Thread", lambda **k: type("T", (), {"start": lambda s: None, "is_alive": lambda s: False})())
+    sup.N = 0
+    sup.main()
+    assert called == []
+
+
+def test_slot_cmd_keeps_clear_groups(monkeypatch, tmp_path):
+    monkeypatch.setenv("VM_SHARED_TMP", "/tmp/ias")
+    sup, _ = _ensure(monkeypatch, tmp_path)
+    monkeypatch.setenv("VM_SHARED_TMP", "/tmp/ias")
+    seen = {}
+
+    class P:
+        pid, returncode = 1, 0
+        def poll(self): return 0
+        def wait(self): return 0
+
+    monkeypatch.setattr(sup.subprocess, "Popen", lambda cmd, **kw: seen.setdefault("cmd", cmd) and P())
+    monkeypatch.setattr(sup.time, "sleep", lambda s: sup.stop.set())
+    sup.run_slot(1)
+    assert "--clear-groups" in seen["cmd"]
+    assert not any(a.startswith("--groups") or a.startswith("--init-groups") for a in seen["cmd"])
+
+
+def test_shared_tmp_chown_oserror_exits_nonzero(monkeypatch, tmp_path):
+    sup = _load(monkeypatch)
+    sup.SHARED_TMP = str(tmp_path / "ias")
+
+    def boom(p, u, g):
+        raise PermissionError(1, "denied")
+
+    monkeypatch.setattr(sup.os, "chown", boom)
+    with pytest.raises(SystemExit) as e:
+        sup.main()
+    assert e.value.code not in (0, None)
