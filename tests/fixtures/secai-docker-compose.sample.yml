@@ -1,0 +1,85 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Bản RÚT GỌN cấu trúc /home/ict/AIEngines/secai/secai-docker/docker-compose.yml
+#  (dùng cho tests/test_ev2_vm_*.py). Không chứa secret: mọi *_KEY là ${...} hoặc rỗng.
+#  Giữ đúng: thụt lề, comment xen giữa, dòng mốc pool-8 xuất hiện 2 lần (pentestcode-8
+#  và gateway), depends_on của gateway, volumes top-level ở cột 0 cuối file.
+# ═══════════════════════════════════════════════════════════════════════════════
+name: secai-docker
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.10.1
+    container_name: secai-docker-qdrant
+    restart: unless-stopped
+
+  pentestcode:
+    image: secai-pentestcode:1.3.14-tools
+    container_name: secai-docker-pentestcode
+    restart: unless-stopped
+    environment:
+      HOME: /ias-home
+      OPENCODE_AUTO_UPDATE: "false"
+    volumes:
+      - pentestcode-home:/ias-home
+    networks: [secai-net, poc-labs-internal]
+
+  pentestcode-8:
+    image: secai-pentestcode:1.3.14-tools
+    container_name: secai-docker-pentestcode-8
+    restart: unless-stopped
+    environment:
+      HOME: /ias-pool-home/pentestcode-8
+      ORCAROUTER_API_KEY: ${ORCAROUTER_API_KEY:-}
+      # auto-sync từ .env QWEN_* — xem .ias/ias.jsonc {env:ORCA_LOCAL_*}.
+      ORCA_LOCAL_BASE_URL: ${QWEN_BASE_URL:-}
+      ORCA_LOCAL_API_KEY: ${QWEN_API_KEY:-}
+      ORCA_LOCAL_MODEL_ID: ${QWEN_MODEL:-}
+    volumes:
+      - pentestcode-pool-8:/ias-pool-home/pentestcode-8
+      - /tmp/ias:/tmp/ias
+    networks: [secai-net, poc-labs-internal]
+
+  gateway:
+    # Image REPRODUCIBLE: build từ ../secai-agent-gateway; release-prod.sh chỉ đổi dòng image:.
+    build:
+      context: ../secai-agent-gateway
+      dockerfile: Dockerfile
+    image: secai-agent-gateway:main-00000000-20261120
+    container_name: secai-docker-gateway
+    restart: unless-stopped
+    command: ["uvicorn", "secai_gateway.unified_app:app", "--host", "0.0.0.0", "--port", "8131"]
+    env_file:
+      - .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      GATEWAY_DB_PATH: /app/data/gateway.db
+    ports:
+      - "8131:8131"
+    volumes:
+      - secai-gw-data:/app/data                                     # sessions/ledger (writable)
+      # Home của 8 slot pool (rw) — gateway cần đọc/xoá <home>/.ias/engagements khi reset
+      # session (exploit_v2.py::_reset_engagement_store), cùng path tuyệt đối với pentestcode-N.
+      - pentestcode-pool-7:/ias-pool-home/pentestcode-7
+      - pentestcode-pool-8:/ias-pool-home/pentestcode-8
+      # exploit_v2_prompt.py: mount live cùng cặp với exploit_v2.py.
+      - /home/ict/AIEngines/secai/secai-docker/docker-compose.yml:/srv/showcase/docker-compose.yml:ro
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      pentestcode:
+        condition: service_healthy     # exploit-v2 engine phải healthy trước khi gateway nhận traffic
+      pentestcode-8: { condition: service_healthy }
+    networks: [secai-net, poc-labs-internal]
+
+networks:
+  secai-net:
+    driver: bridge
+  poc-labs-internal:
+    external: true
+
+volumes:
+  secai-gw-data:
+  pentestcode-home:
+  # ── pool exploit-v2 động (2026-11-10)
+  pentestcode-pool-7:
+  pentestcode-pool-8:
