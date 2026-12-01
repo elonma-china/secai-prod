@@ -112,4 +112,6 @@ scripts/ev2-vm-switch.sh up "$(sed -n 's/^SOURCE_SHA=//p' ~/secai-releases/ev2-v
 
 Lệnh này recreate 2 VM với env mới, rồi recreate cả gateway để nhận `QWEN_*` mới, kèm kiểm `git_sha` và pool. Tất cả chạy dưới lock, xem mục 1. Vì recreate VM **cắt mọi phiên exploit-v2 đang chạy**, lệnh qua chốt chặn ledger trước. Không chạy `docker compose` tay vào gateway prod.
 
+Khi đổi cả máy serving (LLM + embedding + rerank), dùng [`scripts/serving-repoint.sh`](serving-repoint.md): script sửa `QWEN_*` và recreate gateway cùng pool VM đang chạy (đúng image đang chạy), có lock, chốt chặn ledger và tự hoàn tác; nó không probe 24 slot như `up`.
+
 Sau khi đã retire, **không** chạy `docker compose up -d` cho các service `pentestcode*` như quy trình cũ: làm vậy sẽ bật lại pool cũ mà gateway không dùng. Muốn quay về pool cũ thì dùng `rollback --yes`.
