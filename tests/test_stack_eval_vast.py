@@ -1362,3 +1362,15 @@ def test_ghcrtest_refuses_write_or_loose_token(box, tmp_path, name, mode, g_ok):
     extra = {k: v for k, v in g_ok.items() if k != "GHCR_TEST_DATA_PKG"}
     r = sh(EVAL, "ghcrtest", b=box, extra={**extra, "GHCR_TEST_RO_TOKEN_FILE": str(tok)})
     assert r.returncode != 0 and log(box, "ssh") == []
+
+
+def test_ssh_uses_per_eval_known_hosts_not_the_global_file():
+    """Vast reuses proxy host:port pairs (e.g. sshN.vast.ai:PORT) across rentals, so a stale key in
+    ~/.ssh/known_hosts made `up` fail (and auto-destroy) on 2026-12-01. Both ssh paths must pin
+    UserKnownHostsFile to the eval state dir, so every rental starts with an empty known_hosts."""
+    src = EVAL.read_text(encoding="utf-8")
+    ssh_opts = next(line for line in src.splitlines() if line.startswith("ssh_opts()"))
+    rsh_cmd = next(line for line in src.splitlines() if line.startswith("rsh_cmd()"))
+    assert 'UserKnownHostsFile="$SD/known_hosts"' in ssh_opts
+    assert "UserKnownHostsFile=" in rsh_cmd and '"$SD/known_hosts"' in rsh_cmd
+    assert "StrictHostKeyChecking=accept-new" in ssh_opts and "StrictHostKeyChecking=accept-new" in rsh_cmd

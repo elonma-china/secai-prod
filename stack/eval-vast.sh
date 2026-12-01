@@ -99,9 +99,9 @@ try: dp = str(pt["22/tcp"][0]["HostPort"])
 except Exception: pass
 print("\t".join(["FIELDS", g("label"), g("dph_total"), g("actual_status"), g("ssh_host") or g("public_ipaddr"), g("ssh_port") or "22", g("public_ipaddr"), dp]))' "$1"; }
 
-ssh_opts() { SSHO=(-i "$KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes -o ServerAliveInterval=30); }
+ssh_opts() { SSHO=(-i "$KEY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$SD/known_hosts" -o ConnectTimeout=10 -o BatchMode=yes -o ServerAliveInterval=30); }
 # Chuỗi cho `rsync -e`: rsync tách theo khoảng trắng và hiểu nháy kép, nên đường dẫn khoá có dấu cách vẫn đúng.
-rsh_cmd() { printf 'ssh -i "%s" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes -o ServerAliveInterval=30 -p %s' "$KEY" "$PORT"; }
+rsh_cmd() { printf 'ssh -i "%s" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="%s" -o ConnectTimeout=10 -o BatchMode=yes -o ServerAliveInterval=30 -p %s' "$KEY" "$SD/known_hosts" "$PORT"; }
 load_conn() {
     [ -f "$SD/state.json" ] || die "chưa có state ($SD/state.json); chạy 'up' trước"
     HOST="$(sget ssh_host)"; PORT="$(sget ssh_port)"
